@@ -245,6 +245,7 @@ pub struct AppConfig {
     pub email_from_name: Option<String>,
     pub email_sendgrid_api_key: Option<String>,
     pub email_resend_api_key: Option<String>,
+    pub email_sequenzy_api_key: Option<String>,
     pub email_aliyun_access_key_id: Option<String>,
     pub email_aliyun_access_key_secret: Option<String>,
     pub email_aliyun_region: Option<String>,
@@ -1908,6 +1909,10 @@ impl AppConfig {
             email_resend_api_key: env::var("EMAIL_RESEND_API_KEY")
                 .ok()
                 .filter(|s| !s.is_empty()),
+            email_sequenzy_api_key: env::var("EMAIL_SEQUENZY_API_KEY")
+                .or_else(|_| env::var("SEQUENZY_API_KEY"))
+                .ok()
+                .filter(|s| !s.is_empty()),
             email_aliyun_access_key_id: env::var("EMAIL_ALIYUN_ACCESS_KEY_ID")
                 .ok()
                 .filter(|s| !s.is_empty()),
@@ -2070,6 +2075,7 @@ impl AppConfig {
             email_from_name: None,
             email_sendgrid_api_key: None,
             email_resend_api_key: None,
+            email_sequenzy_api_key: None,
             email_aliyun_access_key_id: None,
             email_aliyun_access_key_secret: None,
             email_aliyun_region: None,

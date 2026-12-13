@@ -1,6 +1,6 @@
 //! Email sending implementations
 //!
-//! Supports 6 providers:
+//! Supports 7 providers:
 //!
 //! | Provider | EMAIL_PROVIDER | Description |
 //! |----------|---------------|-------------|
@@ -8,6 +8,7 @@
 //! | `smtp` | lettre SMTP relay |
 //! | `sendgrid` | SendGrid HTTP API |
 //! | `resend` | Resend HTTP API |
+//! | `sequenzy` | Sequenzy transactional HTTP API |
 //! | `aliyun` | Alibaba Cloud DirectMail HTTP API |
 //! | `tencent` | Tencent Cloud SES HTTP API |
 
@@ -239,6 +240,132 @@ impl EmailSender for ResendSender {
 
     fn name(&self) -> &'static str {
         "resend"
+    }
+}
+
+// ── Sequenzy ─────────────────────────────────────────────────
+
+const SEQUENZY_SEND_URL: &str = "https://api.sequenzy.com/api/v1/transactional/send";
+
+/// Email sender backed by Sequenzy's transactional HTTP API.
+pub struct SequenzySender {
+    api_key: String,
+    from: String,
+    from_name: Option<String>,
+    endpoint: String,
+}
+
+impl SequenzySender {
+    /// Create a new Sequenzy email sender targeting Sequenzy's production API.
+    #[must_use]
+    pub fn new(api_key: String, from: String, from_name: Option<String>) -> Self {
+        Self {
+            api_key,
+            from,
+            from_name,
+            endpoint: SEQUENZY_SEND_URL.to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_endpoint(mut self, endpoint: String) -> Self {
+        self.endpoint = endpoint;
+        self
+    }
+
+    fn formatted_from(&self) -> Option<String> {
+        let addr = self.from.trim();
+        if addr.is_empty() {
+            return None;
+        }
+        match self.from_name.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() => Some(format!("{name} <{addr}>")),
+            _ => Some(addr.to_string()),
+        }
+    }
+}
+
+fn escape_html_text(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#x27;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+#[async_trait::async_trait]
+impl EmailSender for SequenzySender {
+    async fn send(&self, msg: &EmailMessage) -> anyhow::Result<()> {
+        if self.api_key.trim().is_empty() {
+            return Err(anyhow::anyhow!("sequenzy api key is not configured"));
+        }
+
+        let html_body = if !msg.html_body.is_empty() {
+            msg.html_body.clone()
+        } else if let Some(text) = &msg.text_body {
+            format!("<pre>{}</pre>", escape_html_text(text))
+        } else {
+            String::new()
+        };
+
+        let mut payload = serde_json::json!({
+            "to": msg.to,
+            "subject": msg.subject,
+            "body": html_body,
+        });
+        if let Some(from) = self.formatted_from() {
+            payload["from"] = serde_json::Value::String(from);
+        }
+
+        let client = crate::notifier::http_client();
+        let resp = client
+            .post(&self.endpoint)
+            .header(
+                crate::constants::HEADER_AUTHORIZATION,
+                format!("{}{}", crate::constants::AUTH_BEARER_PREFIX, self.api_key),
+            )
+            .json(&payload)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
+        let api_failed = parsed
+            .as_ref()
+            .and_then(|v| v.get("success"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(false);
+
+        if !status.is_success() || api_failed {
+            let detail = parsed
+                .as_ref()
+                .and_then(|v| v.get("error"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(body.as_str());
+            tracing::error!("[email/sequenzy] failed: status={status} detail={detail}");
+            return Err(anyhow::anyhow!(
+                "sequenzy failed: status={status} detail={detail}"
+            ));
+        }
+
+        tracing::info!(
+            "[email/sequenzy] sent to={} subject=\"{}\"",
+            msg.to,
+            msg.subject
+        );
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        "sequenzy"
     }
 }
 
@@ -544,5 +671,112 @@ mod tests {
     fn percent_encode_works() {
         assert_eq!(percent_encode("hello world"), "hello%20world");
         assert_eq!(percent_encode("a=b&c=d"), "a%3Db%26c%3Dd");
+    }
+
+    #[tokio::test]
+    async fn sequenzy_sender_rejects_empty_api_key() {
+        let sender = SequenzySender::new(String::new(), "noreply@example.com".into(), None);
+        let err = sender.send(&test_msg()).await.unwrap_err();
+        assert!(err.to_string().contains("api key"));
+        assert_eq!(sender.name(), "sequenzy");
+    }
+
+    #[tokio::test]
+    async fn sequenzy_sender_posts_transactional_payload() {
+        use std::sync::{Arc, Mutex};
+
+        let captured: Arc<Mutex<Option<(String, serde_json::Value)>>> = Arc::new(Mutex::new(None));
+        let cap_clone = Arc::clone(&captured);
+
+        let app = axum::Router::new().route(
+            "/api/v1/transactional/send",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap,
+                      axum::Json(body): axum::Json<serde_json::Value>| {
+                    let cap = Arc::clone(&cap_clone);
+                    async move {
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        if let Ok(mut guard) = cap.lock() {
+                            *guard = Some((auth, body));
+                        }
+                        axum::Json(serde_json::json!({
+                            "success": true,
+                            "emailSendId": "send_123"
+                        }))
+                    }
+                },
+            ),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let sender = SequenzySender::new(
+            "seq_live_test_key".into(),
+            "noreply@example.com".into(),
+            Some("RaisFast".into()),
+        )
+        .with_endpoint(format!("http://{addr}/api/v1/transactional/send"));
+
+        sender.send(&test_msg()).await.unwrap();
+        server.abort();
+
+        let (auth, body) = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(auth, "Bearer seq_live_test_key");
+        assert_eq!(body["to"], "test@example.com");
+        assert_eq!(body["subject"], "Test");
+        assert_eq!(body["body"], "<p>Hello</p>");
+        assert_eq!(body["from"], "RaisFast <noreply@example.com>");
+    }
+
+    #[tokio::test]
+    async fn sequenzy_sender_returns_error_on_api_failure() {
+        let app = axum::Router::new().route(
+            "/api/v1/transactional/send",
+            axum::routing::post(|| async {
+                (
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    axum::Json(serde_json::json!({
+                        "success": false,
+                        "error": "Invalid API key"
+                    })),
+                )
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let sender = SequenzySender::new(
+            "seq_live_secret_value".into(),
+            "noreply@example.com".into(),
+            None,
+        )
+        .with_endpoint(format!("http://{addr}/api/v1/transactional/send"));
+
+        let err = sender.send(&test_msg()).await.unwrap_err().to_string();
+        server.abort();
+        assert!(err.contains("401"));
+        assert!(err.contains("Invalid API key"));
+        assert!(!err.contains("seq_live_secret_value"));
+    }
+
+    #[test]
+    fn build_email_sender_selects_sequenzy() {
+        let mut cfg = crate::config::app::AppConfig::test_defaults();
+        cfg.email_provider = "sequenzy".into();
+        cfg.email_sequenzy_api_key = Some("seq_live_test".into());
+        let sender = crate::notifier::build_email_sender(&cfg);
+        assert_eq!(sender.name(), "sequenzy");
     }
 }
