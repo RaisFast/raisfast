@@ -74,6 +74,11 @@ pub fn build_email_sender(config: &crate::config::app::AppConfig) -> Arc<dyn Ema
             config.email_from.clone().unwrap_or_default(),
             config.email_from_name.clone(),
         )),
+        "sequenzy" => Arc::new(email::SequenzySender::new(
+            config.email_sequenzy_api_key.clone().unwrap_or_default(),
+            config.email_from.clone().unwrap_or_default(),
+            config.email_from_name.clone(),
+        )),
         "aliyun" => Arc::new(email::AliyunDirectMailSender::new(
             config
                 .email_aliyun_access_key_id
